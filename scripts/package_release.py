@@ -81,6 +81,9 @@ RUNTIME_MODULES: Tuple[str, ...] = (
     "cloud_http.py",
     # v1.0.20（阶段二十二 P1）：本地面板 Host / Origin 双闸门 —— main 必依赖它
     "local_guard.py",
+    # 阶段二十七 P0：安全权重拉取防线（来源校验 + 载荷摘要校验）
+    # —— main 必依赖它，漏了直接 import 失败
+    "weight_guard.py",
 )
 
 # 一键脚本：Windows 用户主要用这三个

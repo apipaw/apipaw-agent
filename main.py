@@ -66,6 +66,7 @@ import cloud_http
 import gateway_failover
 import inference_backend
 import local_guard
+import weight_guard
 from ollama_local import (
     DEFAULT_OLLAMA_BASE_URL,
     OllamaError,
@@ -155,6 +156,141 @@ def _gateway_status_payload() -> Dict[str, Any]:
 
 
 # ──────────────────────────────────────────────────────────────
+# 阶段二十七 P0 · 安全权重拉取防线（来源校验 + 载荷摘要校验）
+# ──────────────────────────────────────────────────────────────
+# 云端现在允许**卖家自带模型**上架，推荐条目里可能多带三个字段：
+#   ``hosting_policy``（``creator_only`` / ``public_pull``）
+#   ``source_ref``     （``self-hosted`` / Ollama tag / ``.gguf`` 外链）
+#   ``weights_sha256`` （云端给的权重摘要，可能为空串）
+#
+# ⚠️ **老网关兼容是硬要求**：这三个字段没有 / 为空时，行为必须与今天
+# **完全一致**（照旧能拉取、能绑定）—— 校验只做"加法"，不做"减法"。
+#
+# 元信息只在 ``GET /api/ollama/recommended`` 拉到列表时刷新 ⇒ 拉取 / 绑定
+# 端点**不再联网**（面板每 15s 刷一次列表，缓存始终新鲜）。
+_RECOMMENDED_WEIGHT_META: Dict[str, Dict[str, str]] = {}
+_RECOMMENDED_WEIGHT_LOCK = threading.Lock()
+
+
+def _remember_weight_meta(items: Any) -> None:
+    """记住云端推荐条目的权重元信息（``model_id`` → 来源 / 摘要）。
+
+    只保留三个白名单字段（``hosting_policy`` / ``source_ref`` /
+    ``weights_sha256``），其余云端字段一概不落缓存。
+    """
+    table: Dict[str, Dict[str, str]] = {}
+    for item in (items or []) if isinstance(items, list) else []:
+        if not isinstance(item, dict):
+            continue
+        mid = str(item.get("model_id") or "").strip()
+        if not mid:
+            continue
+        table[mid] = {
+            "hosting_policy": str(item.get("hosting_policy") or "").strip(),
+            "source_ref": str(item.get("source_ref") or "").strip(),
+            "weights_sha256": str(item.get("weights_sha256") or "").strip(),
+        }
+    with _RECOMMENDED_WEIGHT_LOCK:
+        _RECOMMENDED_WEIGHT_META.clear()
+        _RECOMMENDED_WEIGHT_META.update(table)
+
+
+def _lookup_weight_meta(model_id: str) -> Dict[str, str]:
+    """取出某个 ``model_id`` 的权重元信息（没有 ⇒ 空字典）。"""
+    with _RECOMMENDED_WEIGHT_LOCK:
+        return dict(_RECOMMENDED_WEIGHT_META.get(str(model_id or "").strip(), {}))
+
+
+def _annotate_weight_meta(items: Any) -> List[Dict[str, Any]]:
+    """给推荐条目补上来源校验结论（面板据此标注"来源非法 / 未校验"）。
+
+    只**新增**两个字段（``source_status`` / ``source_reason``），
+    云端下发的原始字段一个都不改。
+    """
+    out: List[Dict[str, Any]] = []
+    for item in (items or []) if isinstance(items, list) else []:
+        if not isinstance(item, dict):
+            continue
+        entry = dict(item)
+        source = str(entry.get("source_ref") or "").strip()
+        policy = str(entry.get("hosting_policy") or "").strip()
+        if not source:
+            entry["source_status"] = "none"
+            entry["source_reason"] = "云端未声明权重来源（老网关）"
+        else:
+            try:
+                weight_guard.validate_weight_source(
+                    source, allow_bin=(policy == "public_pull"))
+                entry["source_status"] = "ok"
+                entry["source_reason"] = ""
+            except ValueError as exc:
+                entry["source_status"] = "rejected"
+                entry["source_reason"] = str(exc)
+        out.append(entry)
+    return out
+
+
+def _guard_weight_source(model: str, source_ref: str, weights_sha256: str,
+                         weights_path: str) -> Tuple[Optional[str], Dict[str, Any]]:
+    """校验权重来源与载荷摘要（阶段二十七 P0）。
+
+    返回 ``(拒绝原因 or None, 校验结论)``：
+
+    - 拒绝原因非空 ⇒ 调用方必须回 **400**（人话中文，**不是 500**）；
+    - 校验结论 ``{"status", "detail", ...}``：
+      ``verified``（摘要已核对通过）/ ``mismatch``（摘要不符 ⇒ 拒绝绑定）/
+      ``skipped``（拿不到权重文件真实路径 ⇒ **未校验**，如实标注）/
+      ``not_required``（云端没给来源与摘要 —— 老网关，行为照旧）。
+
+    ⚠️ 云端缓存里的来源是**权威值**（Agent 自己从云端拉的），
+    浏览器传来的只作兜底（老网关 / 面板还没刷新的窗口期）。
+    """
+    meta = _lookup_weight_meta(model)
+    policy = str(meta.get("hosting_policy") or "").strip()
+    effective_source = (str(meta.get("source_ref") or "").strip()
+                        or str(source_ref or "").strip())
+    effective_sha = (str(meta.get("weights_sha256") or "").strip()
+                     or str(weights_sha256 or "").strip())
+    info: Dict[str, Any] = {
+        "status": "not_required",
+        "detail": "云端未声明权重来源与摘要（老网关）—— 未做权重校验",
+        "source_ref": effective_source,
+        "hosting_policy": policy,
+        "verified": False,
+    }
+    if not effective_source and not effective_sha:
+        return None, info
+    if effective_source:
+        try:
+            weight_guard.validate_weight_source(
+                effective_source, allow_bin=(policy == "public_pull"))
+        except ValueError as exc:
+            info["status"] = "rejected"
+            info["detail"] = str(exc)
+            return "权重来源校验未通过：%s" % exc, info
+    if not effective_sha:
+        info["status"] = "not_required"
+        info["detail"] = "云端未给出权重摘要 —— 未做权重校验"
+        return None, info
+    path = str(weights_path or "").strip()
+    if not path or not os.path.isfile(path):
+        info["status"] = "skipped"
+        info["detail"] = ("未校验：拿不到权重文件的真实路径"
+                          "（Ollama tag 的权重在 Ollama 自己的 blob 库里）")
+        return None, info
+    if weight_guard.verify_weights_sha256(path, effective_sha):
+        info["status"] = "verified"
+        info["verified"] = True
+        info["detail"] = "权重摘要已核对通过"
+        return None, info
+    actual = weight_guard.compute_sha256(path) or ""
+    info["status"] = "mismatch"
+    info["detail"] = "权重摘要与云端下发的不一致（期望 %s…，实际 %s…）" % (
+        effective_sha[:12], actual[:12])
+    return "权重摘要校验未通过：%s" % info["detail"], info
+
+
+# ──────────────────────────────────────────────────────────────
 # OpenAI 规范数据模型
 # ──────────────────────────────────────────────────────────────
 class ChatMessage(BaseModel):
@@ -210,15 +346,34 @@ class MeshPrefsRequest(BaseModel):
 
 
 class OllamaPullRequest(BaseModel):
-    """免命令行拉取本机模型（阶段十三 P2）。"""
+    """免命令行拉取本机模型（阶段十三 P2）。
+
+    阶段二十七 P0 追加三个**可选**字段（老网关 / 老面板不传 ⇒ 完全照旧）：
+
+    - ``source_ref``：云端推荐条目里的权重来源（``self-hosted`` / Ollama tag /
+      ``.gguf`` 外链）—— 拉取前会被 :mod:`weight_guard` 校验；
+    - ``weights_sha256``：云端下发的权重摘要（空串 = 无从校验）；
+    - ``weights_path``：权重文件在本机的真实路径（拿得到就核对摘要）。
+    """
 
     model: str = Field(default="", max_length=256)
+    source_ref: str = Field(default="", max_length=1024)
+    weights_sha256: str = Field(default="", max_length=128)
+    weights_path: str = Field(default="", max_length=1024)
 
 
 class OllamaBindRequest(BaseModel):
-    """把本机某个模型设为当前接单模型（阶段十三 P2）。"""
+    """把本机某个模型设为当前接单模型（阶段十三 P2）。
+
+    阶段二十七 P0 追加三个**可选**字段（语义同
+    :class:`OllamaPullRequest`）：``source_ref`` / ``weights_sha256`` /
+    ``weights_path`` —— 摘要不符 ⇒ **拒绝绑定**（不写配置）。
+    """
 
     model: str = Field(default="", max_length=256)
+    source_ref: str = Field(default="", max_length=1024)
+    weights_sha256: str = Field(default="", max_length=128)
+    weights_path: str = Field(default="", max_length=1024)
 
 
 class OllamaEvolveRequest(BaseModel):
@@ -794,9 +949,11 @@ def create_app() -> FastAPI:
                 "error": "读取云端推荐列表失败：%s" % exc,
             })
         items = data.get("models") if isinstance(data, dict) else None
+        # 阶段二十七 P0：记住条目的权重元信息（拉取 / 绑定时据此校验来源）
+        _remember_weight_meta(items)
         return JSONResponse(status_code=200, content={
             "ok": True,
-            "models": items or [],
+            "models": _annotate_weight_meta(items),
             "count": len(items or []),
             "stale": bool(stale),
             "error": ("云端暂时取不到，下面是上次成功取到的内容" if stale else ""),
@@ -820,6 +977,14 @@ def create_app() -> FastAPI:
         except ValueError as exc:
             return JSONResponse(status_code=400, content={
                 "ok": False, "started": False, "message": str(exc)})
+        # 阶段二十七 P0 · 安全权重拉取防线：来源非法 / 摘要不符 ⇒ 400（不是 500）
+        reason, weight_info = _guard_weight_source(
+            model, req.source_ref, req.weights_sha256, req.weights_path)
+        if reason:
+            print("[ollama] 权重来源校验未通过，已拒绝拉取 %s：%s" % (model, reason))
+            return JSONResponse(status_code=400, content={
+                "ok": False, "started": False, "message": reason,
+                "weight_check": weight_info})
         base_url = str(cfg.backend_base_url or DEFAULT_OLLAMA_BASE_URL)
 
         def _on_success(pulled: str) -> None:
@@ -850,7 +1015,8 @@ def create_app() -> FastAPI:
         return JSONResponse(status_code=200, content={
             "ok": True, "started": True, "model": model,
             "message": "已开始拉取 %s，可在本页查看进度" % model,
-            "pull": pull_manager.status()})
+            "pull": pull_manager.status(),
+            "weight_check": weight_info})
 
     @app.post("/api/ollama/bind")
     async def api_ollama_bind(req: OllamaBindRequest, request: Request) -> JSONResponse:
@@ -863,6 +1029,15 @@ def create_app() -> FastAPI:
         except ValueError as exc:
             return JSONResponse(status_code=400, content={
                 "ok": False, "message": str(exc)})
+        # 阶段二十七 P0 · 安全权重拉取防线：来源非法 / 摘要不符 ⇒ 拒绝绑定
+        # （**不写配置** —— 返回 400 + 人话中文，**不是 500**）
+        reason, weight_info = _guard_weight_source(
+            model, req.source_ref, req.weights_sha256, req.weights_path)
+        if reason:
+            print("[ollama] 权重来源校验未通过，已拒绝绑定 %s：%s" % (model, reason))
+            return JSONResponse(status_code=400, content={
+                "ok": False, "message": reason,
+                "weight_check": weight_info})
         base_url = str(cfg.backend_base_url or DEFAULT_OLLAMA_BASE_URL)
         info = list_local_models(base_url)
         installed = {str(m.get("name") or "") for m in (info.get("models") or [])}
@@ -885,6 +1060,7 @@ def create_app() -> FastAPI:
             "ok": True, "model": model,
             "backend_model": saved.get("backend_model"),
             "model_name": saved.get("model_name"),
+            "weight_check": weight_info,
             "message": "已设为当前接单模型，下一次派单立即生效"})
 
     # ── 阶段十五 P2：云端黄金记忆 ⇒ 本机一键合成进化模型 ──────────────

@@ -942,12 +942,27 @@ UI_HTML = r"""<!DOCTYPE html>
     return btn;
   }
 
-  function bindModel(model, btn) {
+  // 阶段二十七 P0：如实回显权重校验结论（"未校验"绝不装作"已校验"）
+  function weightNote(body) {
+    var wc = (body && body.weight_check) || null;
+    if (!wc) { return ""; }
+    if (wc.status === "verified") { return " · 权重摘要已核对通过"; }
+    if (wc.status === "skipped") { return " · 权重未校验（拿不到权重文件路径）"; }
+    if (wc.status === "not_required") { return ""; }
+    return " · 权重校验：" + (wc.status || "");
+  }
+
+  function bindModel(model, btn, meta) {
     btn.disabled = true;
+    var wm = meta || {};
     fetch("/api/ollama/bind", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ model: model })
+      body: JSON.stringify({
+        model: model,
+        source_ref: wm.source_ref || "",
+        weights_sha256: wm.weights_sha256 || ""
+      })
     })
       .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, body: j }; }); })
       .then(function (res) {
@@ -956,19 +971,24 @@ UI_HTML = r"""<!DOCTYPE html>
           btn.disabled = false;
           return;
         }
-        sayOllama("已设为当前接单模型：" + model + "（下一次派单立即生效）", "ok");
+        sayOllama("已设为当前接单模型：" + model + "（下一次派单立即生效）" + weightNote(res.body), "ok");
         loadOllama();
       })
       .catch(function (e) { sayOllama("请求失败：" + e.message, "err"); btn.disabled = false; });
   }
 
-  function pullModel(model, btn) {
+  function pullModel(model, btn, meta) {
     btn.disabled = true;
+    var wm = meta || {};
     sayOllama("已触发拉取 " + model + "（后台下载，可离开本页）…", "wait");
     fetch("/api/ollama/pull", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ model: model })
+      body: JSON.stringify({
+        model: model,
+        source_ref: wm.source_ref || "",
+        weights_sha256: wm.weights_sha256 || ""
+      })
     })
       .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, body: j }; }); })
       .then(function (res) {
@@ -977,7 +997,7 @@ UI_HTML = r"""<!DOCTYPE html>
           btn.disabled = false;
           return;
         }
-        sayOllama("正在拉取 " + model + "…", "wait");
+        sayOllama("正在拉取 " + model + "…" + weightNote(res.body), "wait");
         startPullPoll();
       })
       .catch(function (e) { sayOllama("请求失败：" + e.message, "err"); btn.disabled = false; });
@@ -1089,23 +1109,35 @@ UI_HTML = r"""<!DOCTYPE html>
           nm.textContent = String(m.display_name || mid);
           var meta = document.createElement("div");
           meta.className = "ollama-meta";
-          meta.textContent = [
+          var metaText = [
             mid,
             "在线节点 " + (m.online_nodes || 0),
             "最低显存 " + (m.min_vram_gb || 0) + "GB",
             "输入 $" + (m.prompt_price_per_1k || 0) + "/1k",
             "输出 $" + (m.completion_price_per_1k || 0) + "/1k"
           ].join(" · ");
+          // 阶段二十七 P0：来源非法 ⇒ 按钮禁用并如实标注原因
+          var rejected = String(m.source_status || "") === "rejected";
+          if (rejected) {
+            metaText += " · 权重来源非法（已拒绝拉取）：" + String(m.source_reason || "");
+          } else if (String(m.source_status || "") === "ok") {
+            metaText += " · 权重来源已校验";
+          }
+          meta.textContent = metaText;
           info.appendChild(nm);
           info.appendChild(meta);
           row.appendChild(info);
+          var wmeta = {
+            source_ref: String(m.source_ref || ""),
+            weights_sha256: String(m.weights_sha256 || "")
+          };
           if (installedNames[mid]) {
-            row.appendChild(mkBtn("设为当前接单模型", false, function () {
-              bindModel(mid, this);
+            row.appendChild(mkBtn("设为当前接单模型", rejected, function () {
+              bindModel(mid, this, wmeta);
             }));
           } else {
-            row.appendChild(mkBtn("一键拉取并绑定", false, function () {
-              pullModel(mid, this);
+            row.appendChild(mkBtn("一键拉取并绑定", rejected, function () {
+              pullModel(mid, this, wmeta);
             }));
           }
           recModelsEl.appendChild(row);
